@@ -55,6 +55,7 @@ try { developerAuthApp = firebase.app('developerPasswordCheck'); } catch(e) { de
 const CLOUD_PATH = 'jubileeSBA/state';
 const PROMO_HISTORY_PATH = 'jubileeSBA/promotionHistory';
 let cloudSyncReady=false, cloudSaveTimer=null, cloudBusy=false;
+let cloudListenerRef=null, cloudListenerHandler=null, cloudApplyingRemote=false, cloudDirty=false, lastCloudUpdatedAt=0;
 let loggedIn=false;let currentTab=1;let viewingArchive=null;let savedBeforeArchive=null;let locked=false;let _top10=[];
 // Firebase forbids . # $ [ ] / in object keys. Encode keys recursively,
 // including keys inside archived snapshots, and decode them after download.
@@ -77,11 +78,58 @@ function decodeFirebaseObjectKeys(value){
   return value;
 }
 function cloudSnapshot(){return encodeFirebaseObjectKeys({DATA:cp(DATA),store:cp(store),attStore:cp(attStore),metaStore:cp(metaStore),blankSlots:cp(blankSlots),archiveStore:cp(archiveStore),photoStore:cp(photoStore),logoStore:cp(logoStore),repeaters:cp(repeaters||[]),updatedAt:Date.now()});}
-async function saveCloudStateNow(){if(!cloudSyncReady||!loggedIn||viewingArchive)return;await firebaseDB.ref(CLOUD_PATH).set(cloudSnapshot());await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));let el=document.getElementById('cloudStatus');if(el)el.textContent='Synced online';}
-function scheduleCloudSave(){if(!cloudSyncReady||!loggedIn||viewingArchive)return;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(async()=>{try{cloudBusy=true;await saveCloudStateNow();}catch(e){let el=document.getElementById('cloudStatus');if(el)el.textContent='Cloud sync failed';console.error('Firebase save failed:',e);alert('Your changes are saved on this device, but online sync failed: '+e.message+'\nPlease check your internet connection and Firebase Database Rules.');}finally{cloudBusy=false;}},900);}
-async function loadOrCreateCloudState(){let ref=firebaseDB.ref(CLOUD_PATH);let snap=await ref.once('value');let historySnap=await firebaseDB.ref(PROMO_HISTORY_PATH).once('value');if(snap.exists()){let d=decodeFirebaseObjectKeys(snap.val()||{});if(Array.isArray(d.DATA)){DATA=d.DATA;}store=d.store||{};attStore=d.attStore||{};metaStore=d.metaStore||metaStore;blankSlots=d.blankSlots||{};archiveStore=d.archiveStore||{};photoStore=d.photoStore||{};logoStore=d.logoStore||{};repeaters=d.repeaters||[];promoHistory=historySnap.exists()?decodeFirebaseObjectKeys(historySnap.val()||[]):(d.promoHistory||[]);if(!historySnap.exists()&&promoHistory.length){await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));}else{if(historySnap.exists())promoHistory=decodeFirebaseObjectKeys(historySnap.val()||[]);await ref.set(cloudSnapshot());await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}cloudSyncReady=true;localSave(false);saveDATA();try{localStorage.removeItem('jubilee_promotion_history');localStorage.removeItem('jubilee_promotion_backup');localStorage.removeItem('jubilee_archive');}catch(e){}rebuildClasses();buildAcademicYears();refreshArchiveSelect();let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();let el=document.getElementById('cloudStatus');if(el)el.textContent='Connected — synced online';}
+function applyCloudSnapshot(raw){
+  let d=decodeFirebaseObjectKeys(raw||{});
+  cloudApplyingRemote=true;
+  try{
+    if(Array.isArray(d.DATA))DATA=d.DATA;
+    store=d.store||{};attStore=d.attStore||{};metaStore=d.metaStore||metaStore;
+    blankSlots=d.blankSlots||{};archiveStore=d.archiveStore||{};photoStore=d.photoStore||{};
+    logoStore=d.logoStore||{};repeaters=d.repeaters||[];
+    if(Array.isArray(d.promoHistory))promoHistory=d.promoHistory;
+    try{
+      localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));
+      localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));
+      localStorage.setItem('jubilee_v2',JSON.stringify(store));
+      localStorage.setItem('jubilee_att',JSON.stringify(attStore));
+      localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));
+      localStorage.setItem('jubilee_logos',JSON.stringify(logoStore));
+      localStorage.setItem('jubilee_blanks',JSON.stringify(blankSlots));
+      localStorage.setItem('jubilee_photos',JSON.stringify(photoStore));
+      localStorage.setItem('jubilee_repeaters',JSON.stringify(repeaters));
+    }catch(e){console.warn('Local cache update failed:',e);}
+    rebuildClasses();buildAcademicYears();refreshArchiveSelect();
+    let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';
+    render();
+  }finally{cloudApplyingRemote=false;}
+}
+function startCloudListener(){
+  stopCloudListener();
+  cloudListenerRef=firebaseDB.ref(CLOUD_PATH);
+  cloudListenerHandler=snap=>{
+    if(!loggedIn||!cloudSyncReady||viewingArchive||!snap.exists())return;
+    let raw=snap.val()||{};let stamp=Number(raw.updatedAt)||0;
+    if(stamp<=lastCloudUpdatedAt)return;
+    if(cloudDirty||cloudBusy){
+      let el=document.getElementById('cloudStatus');
+      if(el)el.textContent='Another device has changes — finish saving here first';
+      return;
+    }
+    lastCloudUpdatedAt=stamp;
+    applyCloudSnapshot(raw);
+    let el=document.getElementById('cloudStatus');if(el)el.textContent='Live — updated from another device';
+  };
+  cloudListenerRef.on('value',cloudListenerHandler,err=>{
+    console.error('Firebase live listener failed:',err);
+    let el=document.getElementById('cloudStatus');if(el)el.textContent='Live sync disconnected';
+  });
+}
+function stopCloudListener(){if(cloudListenerRef&&cloudListenerHandler)cloudListenerRef.off('value',cloudListenerHandler);cloudListenerRef=null;cloudListenerHandler=null;}
+async function saveCloudStateNow(){if(!cloudSyncReady||!loggedIn||viewingArchive)return;let outgoing=cloudSnapshot();await firebaseDB.ref(CLOUD_PATH).set(outgoing);lastCloudUpdatedAt=Number(outgoing.updatedAt)||lastCloudUpdatedAt;await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));cloudDirty=false;let el=document.getElementById('cloudStatus');if(el)el.textContent='Synced online';}
+function scheduleCloudSave(){if(cloudApplyingRemote||!cloudSyncReady||!loggedIn||viewingArchive)return;cloudDirty=true;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(async()=>{try{cloudBusy=true;await saveCloudStateNow();}catch(e){let el=document.getElementById('cloudStatus');if(el)el.textContent='Cloud sync failed';console.error('Firebase save failed:',e);alert('Your changes are saved on this device, but online sync failed: '+e.message+'\nPlease check your internet connection and Firebase Database Rules.');}finally{cloudBusy=false;}},900);}
+async function loadOrCreateCloudState(){let ref=firebaseDB.ref(CLOUD_PATH);let snap=await ref.once('value');let historySnap=await firebaseDB.ref(PROMO_HISTORY_PATH).once('value');if(snap.exists()){let d=decodeFirebaseObjectKeys(snap.val()||{});if(Array.isArray(d.DATA)){DATA=d.DATA;}store=d.store||{};attStore=d.attStore||{};metaStore=d.metaStore||metaStore;blankSlots=d.blankSlots||{};archiveStore=d.archiveStore||{};photoStore=d.photoStore||{};logoStore=d.logoStore||{};repeaters=d.repeaters||[];promoHistory=historySnap.exists()?decodeFirebaseObjectKeys(historySnap.val()||[]):(d.promoHistory||[]);if(!historySnap.exists()&&promoHistory.length){await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));}else{if(historySnap.exists())promoHistory=decodeFirebaseObjectKeys(historySnap.val()||[]);await ref.set(cloudSnapshot());await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}cloudSyncReady=true;lastCloudUpdatedAt=Number((snap.val()||{}).updatedAt)||0;localSave(false);saveDATA();cloudDirty=false;try{localStorage.removeItem('jubilee_promotion_history');localStorage.removeItem('jubilee_promotion_backup');localStorage.removeItem('jubilee_archive');}catch(e){}rebuildClasses();buildAcademicYears();refreshArchiveSelect();let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();startCloudListener();let el=document.getElementById('cloudStatus');if(el)el.textContent='Connected — live sync active';}
 async function doLogin(){let em=(document.getElementById('loginEmail').value||'').trim();let pw=document.getElementById('loginPass').value||'';if(!em||!pw){alert('Please enter the Firebase account email and password.');return;}try{await firebaseAuth.signInWithEmailAndPassword(em,pw);loggedIn=true;document.getElementById('loginScreen').style.display='none';let el=document.getElementById('cloudStatus');if(el)el.textContent='Connecting to online records…';await loadOrCreateCloudState();showTab(1,null);}catch(e){loggedIn=false;alert('Login or cloud connection failed: '+(e.code==='auth/invalid-credential'?'The email or password is incorrect.':e.message));}}
-async function doLogout(){developerSectionAccess=false;loggedIn=false;cloudSyncReady=false;clearTimeout(cloudSaveTimer);document.getElementById('loginPass').value='';document.getElementById('loginScreen').style.display='flex';try{await firebaseAuth.signOut();}catch(e){console.error(e);}showTab(1,null);}
+async function doLogout(){developerSectionAccess=false;loggedIn=false;stopCloudListener();cloudSyncReady=false;cloudDirty=false;clearTimeout(cloudSaveTimer);document.getElementById('loginPass').value='';document.getElementById('loginScreen').style.display='flex';try{await firebaseAuth.signOut();}catch(e){console.error(e);}showTab(1,null);}
 function isOld(c){return String(c||'').startsWith('OLD STUDENTS');}
 function blockIfArchive(){if(viewingArchive){alert('READ ONLY — Archive view. Press Exit Archive first.');return true;}return false;}
 function rebuildClasses(){let base=['KG1','KG2','BS1','BS2','BS3','BS4','BS5','BS6','JHS1','JHS2','JHS3'];let extra=[...new Set(DATA.map(d=>d[0]))].filter(c=>!isOld(c)&&!base.includes(c));classes=base.concat(extra);let clsEl=document.getElementById('cls');if(clsEl){let cur=clsEl.value;clsEl.innerHTML=classes.map(c=>'<option>'+c+'</option>').join('');if(cur&&classes.includes(cur))clsEl.value=cur;else if(!classes.includes(cur))clsEl.value=base[0];}}
