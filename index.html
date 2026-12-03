@@ -57,7 +57,7 @@ try { developerAuthApp = firebase.app('developerPasswordCheck'); } catch(e) { de
 const CLOUD_PATH = 'jubileeSBA/state';
 const PROMO_HISTORY_PATH = 'jubileeSBA/promotionHistory';
 let cloudSyncReady=false, cloudSaveTimer=null, cloudBusy=false;
-let cloudListenerRef=null, cloudListenerHandler=null, cloudApplyingRemote=false, cloudDirty=false, lastCloudUpdatedAt=0;
+let cloudListenerRef=null, cloudListenerHandler=null, cloudApplyingRemote=false, cloudDirty=false, lastCloudUpdatedAt=0, cloudBaseState=null;
 let loggedIn=false;let currentTab=1;let viewingArchive=null;let savedBeforeArchive=null;let locked=false;let _top10=[];
 // Firebase forbids . # $ [ ] / in object keys. Encode keys recursively,
 // including keys inside archived snapshots, and decode them after download.
@@ -80,6 +80,44 @@ function decodeFirebaseObjectKeys(value){
   return value;
 }
 function cloudSnapshot(){return encodeFirebaseObjectKeys({DATA:cp(DATA),store:cp(store),attStore:cp(attStore),metaStore:cp(metaStore),blankSlots:cp(blankSlots),archiveStore:cp(archiveStore),photoStore:cp(photoStore),logoStore:cp(logoStore),repeaters:cp(repeaters||[]),updatedAt:Date.now()});}
+function cloudEqual(a,b){return JSON.stringify(a)===JSON.stringify(b);}
+function cloudArrayIdentity(v,i){
+  if(Array.isArray(v)&&v.length>=2&&typeof v[0]==='string'&&typeof v[1]==='string')return 'student:'+v[0]+'|'+v[1];
+  if(v&&typeof v==='object'&&typeof v.name==='string')return 'name:'+v.name;
+  if(v&&typeof v==='object'&&(v.from||v.year)&&v.when)return 'history:'+(v.from||v.year)+'|'+(v.to||'')+'|'+v.when;
+  return 'index:'+i;
+}
+function mergeCloudValue(base,local,remote){
+  if(local===undefined&&remote===undefined)return undefined;
+  if(cloudEqual(local,base))return remote===undefined?undefined:cp(remote);
+  if(cloudEqual(remote,base))return cp(local);
+  if(local===undefined)return remote===undefined?undefined:cp(remote);
+  if(remote===undefined)return cp(local);
+  if(Array.isArray(base)&&Array.isArray(local)&&Array.isArray(remote)){
+    const bm=new Map(),lm=new Map(),rm=new Map();
+    base.forEach((v,i)=>bm.set(cloudArrayIdentity(v,i),v));
+    local.forEach((v,i)=>lm.set(cloudArrayIdentity(v,i),v));
+    remote.forEach((v,i)=>rm.set(cloudArrayIdentity(v,i),v));
+    const order=[...rm.keys(),...lm.keys()].filter((k,i,a)=>a.indexOf(k)===i),out=[];
+    order.forEach(k=>{
+      const b=bm.get(k),l=lm.get(k),r=rm.get(k);
+      if(l===undefined&&r===undefined)return;
+      if(l===undefined){if(b!==undefined&&!cloudEqual(r,b))out.push(cp(r));return;}
+      if(r===undefined){if(b!==undefined&&!cloudEqual(l,b))out.push(cp(l));else if(b===undefined){};return;}
+      out.push(mergeCloudValue(b,l,r));
+    });
+    if(out.every(v=>v&&typeof v==='object'&&!Array.isArray(v)&&typeof v.name==='string'))out.sort((a,b)=>a.name.localeCompare(b.name));
+    else if(out.every(v=>Array.isArray(v)&&v.length>=2&&typeof v[0]==='string'))out.sort((a,b)=>(a[0]+'|'+a[1]).localeCompare(b[0]+'|'+b[1]));
+    return out;
+  }
+  if(base&&local&&remote&&typeof base==='object'&&typeof local==='object'&&typeof remote==='object'&&!Array.isArray(base)&&!Array.isArray(local)&&!Array.isArray(remote)){
+    const out={},keys=new Set([...Object.keys(base),...Object.keys(local),...Object.keys(remote)]);
+    keys.forEach(k=>{const v=mergeCloudValue(base[k],local[k],remote[k]);if(v!==undefined)out[k]=v;});
+    return out;
+  }
+  // For a true same-field conflict, the most recently submitted local edit wins.
+  return cp(local);
+}
 function applyCloudSnapshot(raw){
   let d=decodeFirebaseObjectKeys(raw||{});
   cloudApplyingRemote=true;
@@ -90,46 +128,59 @@ function applyCloudSnapshot(raw){
     logoStore=d.logoStore||{};repeaters=d.repeaters||[];
     if(Array.isArray(d.promoHistory))promoHistory=d.promoHistory;
     try{
-      localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));
-      localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));
-      localStorage.setItem('jubilee_v2',JSON.stringify(store));
-      localStorage.setItem('jubilee_att',JSON.stringify(attStore));
-      localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));
-      localStorage.setItem('jubilee_logos',JSON.stringify(logoStore));
-      localStorage.setItem('jubilee_blanks',JSON.stringify(blankSlots));
-      localStorage.setItem('jubilee_photos',JSON.stringify(photoStore));
+      localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));
+      localStorage.setItem('jubilee_v2',JSON.stringify(store));localStorage.setItem('jubilee_att',JSON.stringify(attStore));
+      localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));localStorage.setItem('jubilee_logos',JSON.stringify(logoStore));
+      localStorage.setItem('jubilee_blanks',JSON.stringify(blankSlots));localStorage.setItem('jubilee_photos',JSON.stringify(photoStore));
       localStorage.setItem('jubilee_repeaters',JSON.stringify(repeaters));
     }catch(e){console.warn('Local cache update failed:',e);}
     rebuildClasses();buildAcademicYears();refreshArchiveSelect();
-    let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';
-    render();
+    let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();
   }finally{cloudApplyingRemote=false;}
 }
 function startCloudListener(){
-  stopCloudListener();
-  cloudListenerRef=firebaseDB.ref(CLOUD_PATH);
+  stopCloudListener();cloudListenerRef=firebaseDB.ref(CLOUD_PATH);
   cloudListenerHandler=snap=>{
     if(!loggedIn||!cloudSyncReady||viewingArchive||!snap.exists())return;
-    let raw=snap.val()||{};let stamp=Number(raw.updatedAt)||0;
+    let raw=snap.val()||{},stamp=Number(raw.updatedAt)||0;
     if(stamp<=lastCloudUpdatedAt)return;
-    if(cloudDirty||cloudBusy){
-      let el=document.getElementById('cloudStatus');
-      if(el)el.textContent='Another device has changes — finish saving here first';
-      return;
-    }
-    lastCloudUpdatedAt=stamp;
-    applyCloudSnapshot(raw);
-    let el=document.getElementById('cloudStatus');if(el)el.textContent='Live — updated from another device';
+    if(cloudDirty||cloudBusy){let el=document.getElementById('cloudStatus');if(el)el.textContent='Saving your changes and merging updates…';return;}
+    lastCloudUpdatedAt=stamp;cloudBaseState=decodeFirebaseObjectKeys(raw);applyCloudSnapshot(raw);
+    let el=document.getElementById('cloudStatus');if(el)el.textContent='Live — updated from another teacher';
   };
-  cloudListenerRef.on('value',cloudListenerHandler,err=>{
-    console.error('Firebase live listener failed:',err);
-    let el=document.getElementById('cloudStatus');if(el)el.textContent='Live sync disconnected';
-  });
+  cloudListenerRef.on('value',cloudListenerHandler,err=>{console.error('Firebase live listener failed:',err);let el=document.getElementById('cloudStatus');if(el)el.textContent='Live sync disconnected';});
 }
 function stopCloudListener(){if(cloudListenerRef&&cloudListenerHandler)cloudListenerRef.off('value',cloudListenerHandler);cloudListenerRef=null;cloudListenerHandler=null;}
-async function saveCloudStateNow(){if(!cloudSyncReady||!loggedIn||viewingArchive)return;let outgoing=cloudSnapshot();await firebaseDB.ref(CLOUD_PATH).set(outgoing);lastCloudUpdatedAt=Number(outgoing.updatedAt)||lastCloudUpdatedAt;await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));cloudDirty=false;let el=document.getElementById('cloudStatus');if(el)el.textContent='Synced online';}
-function scheduleCloudSave(){if(cloudApplyingRemote||!cloudSyncReady||!loggedIn||viewingArchive)return;cloudDirty=true;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(async()=>{try{cloudBusy=true;await saveCloudStateNow();}catch(e){let el=document.getElementById('cloudStatus');if(el)el.textContent='Cloud sync failed';console.error('Firebase save failed:',e);alert('Your changes are saved on this device, but online sync failed: '+e.message+'\nPlease check your internet connection and Firebase Database Rules.');}finally{cloudBusy=false;}},900);}
-async function loadOrCreateCloudState(){let ref=firebaseDB.ref(CLOUD_PATH);let snap=await ref.once('value');let historySnap=await firebaseDB.ref(PROMO_HISTORY_PATH).once('value');if(snap.exists()){let d=decodeFirebaseObjectKeys(snap.val()||{});if(Array.isArray(d.DATA)){DATA=d.DATA;}store=d.store||{};attStore=d.attStore||{};metaStore=d.metaStore||metaStore;blankSlots=d.blankSlots||{};archiveStore=d.archiveStore||{};photoStore=d.photoStore||{};logoStore=d.logoStore||{};repeaters=d.repeaters||[];promoHistory=historySnap.exists()?decodeFirebaseObjectKeys(historySnap.val()||[]):(d.promoHistory||[]);if(!historySnap.exists()&&promoHistory.length){await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));}else{if(historySnap.exists())promoHistory=decodeFirebaseObjectKeys(historySnap.val()||[]);await ref.set(cloudSnapshot());await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}cloudSyncReady=true;lastCloudUpdatedAt=Number((snap.val()||{}).updatedAt)||0;localSave(false);saveDATA();cloudDirty=false;try{localStorage.removeItem('jubilee_promotion_history');localStorage.removeItem('jubilee_promotion_backup');localStorage.removeItem('jubilee_archive');}catch(e){}rebuildClasses();buildAcademicYears();refreshArchiveSelect();let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();startCloudListener();let el=document.getElementById('cloudStatus');if(el)el.textContent='Connected — live sync active';}
+async function saveCloudStateNow(){
+  if(!cloudSyncReady||!loggedIn||viewingArchive)return;
+  const local=decodeFirebaseObjectKeys(cloudSnapshot()),base=cloudBaseState?cp(cloudBaseState):{};
+  const result=await firebaseDB.ref(CLOUD_PATH).transaction(current=>{
+    const remote=decodeFirebaseObjectKeys(current||{});
+    const merged=mergeCloudValue(base,local,remote)||{};
+    merged.updatedAt=Date.now();
+    return encodeFirebaseObjectKeys(merged);
+  });
+  if(!result.committed)throw new Error('Firebase could not commit the merged changes. Please retry.');
+  const committed=decodeFirebaseObjectKeys(result.snapshot.val()||{});
+  cloudBaseState=cp(committed);lastCloudUpdatedAt=Number(committed.updatedAt)||Date.now();
+  // Keep the separate history node in step using a transaction too.
+  await firebaseDB.ref(PROMO_HISTORY_PATH).transaction(current=>{
+    const remote=decodeFirebaseObjectKeys(current||[]),baseHistory=base.promoHistory||[],localHistory=local.promoHistory||[];
+    return encodeFirebaseObjectKeys(mergeCloudValue(baseHistory,localHistory,remote)||[]);
+  });
+  cloudDirty=false;const localCheck=cp(local),committedCheck=cp(committed);delete localCheck.updatedAt;delete committedCheck.updatedAt;if(!cloudEqual(localCheck,committedCheck))applyCloudSnapshot(encodeFirebaseObjectKeys(committed));
+  let el=document.getElementById('cloudStatus');if(el)el.textContent='Saved to cloud — all teacher updates merged';
+}
+function scheduleCloudSave(){
+  if(cloudApplyingRemote||!cloudSyncReady||!loggedIn||viewingArchive)return;
+  cloudDirty=true;let el=document.getElementById('cloudStatus');if(el)el.textContent='Saving…';
+  clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(async()=>{
+    try{cloudBusy=true;await saveCloudStateNow();}
+    catch(e){let status=document.getElementById('cloudStatus');if(status)status.textContent='Cloud save failed — changes remain on this device';console.error('Firebase merged save failed:',e);}
+    finally{cloudBusy=false;}
+  },700);
+}
+async function loadOrCreateCloudState(){let ref=firebaseDB.ref(CLOUD_PATH);let snap=await ref.once('value');let historySnap=await firebaseDB.ref(PROMO_HISTORY_PATH).once('value');if(snap.exists()){let d=decodeFirebaseObjectKeys(snap.val()||{});if(Array.isArray(d.DATA)){DATA=d.DATA;}store=d.store||{};attStore=d.attStore||{};metaStore=d.metaStore||metaStore;blankSlots=d.blankSlots||{};archiveStore=d.archiveStore||{};photoStore=d.photoStore||{};logoStore=d.logoStore||{};repeaters=d.repeaters||[];promoHistory=historySnap.exists()?decodeFirebaseObjectKeys(historySnap.val()||[]):(d.promoHistory||[]);if(!historySnap.exists()&&promoHistory.length){await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));}else{if(historySnap.exists())promoHistory=decodeFirebaseObjectKeys(historySnap.val()||[]);await ref.set(cloudSnapshot());await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}cloudSyncReady=true;cloudBaseState=snap.exists()?decodeFirebaseObjectKeys(snap.val()||{}):decodeFirebaseObjectKeys(cloudSnapshot());lastCloudUpdatedAt=Number((snap.val()||{}).updatedAt)||0;localSave(false);saveDATA();cloudDirty=false;try{localStorage.removeItem('jubilee_promotion_history');localStorage.removeItem('jubilee_promotion_backup');localStorage.removeItem('jubilee_archive');}catch(e){}rebuildClasses();buildAcademicYears();refreshArchiveSelect();let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();startCloudListener();let el=document.getElementById('cloudStatus');if(el)el.textContent='Connected — live sync active';}
 async function doLogin(){let em=(document.getElementById('loginEmail').value||'').trim();let pw=document.getElementById('loginPass').value||'';if(!em||!pw){alert('Please enter the Firebase account email and password.');return;}try{await firebaseAuth.signInWithEmailAndPassword(em,pw);loggedIn=true;document.getElementById('loginScreen').style.display='none';let el=document.getElementById('cloudStatus');if(el)el.textContent='Connecting to online records…';await loadOrCreateCloudState();showTab(1,null);}catch(e){loggedIn=false;alert('Login or cloud connection failed: '+(e.code==='auth/invalid-credential'?'The email or password is incorrect.':e.message));}}
 async function doLogout(){developerSectionAccess=false;loggedIn=false;stopCloudListener();cloudSyncReady=false;cloudDirty=false;clearTimeout(cloudSaveTimer);document.getElementById('loginPass').value='';document.getElementById('loginScreen').style.display='flex';try{await firebaseAuth.signOut();}catch(e){console.error(e);}showTab(1,null);}
 function isOld(c){return String(c||'').startsWith('OLD STUDENTS');}
@@ -261,8 +312,26 @@ function prevLearner(){let s=document.getElementById('repLearner');if(s.selected
 function printAll(){if(!requireDeveloperSection())return;let cls=document.getElementById('cls').value;let ns=DATA.filter(d=>d[0]==cls).map(d=>d[1]);document.getElementById('printAllArea').innerHTML=ns.map(n=>buildOneReport(n)).join('');document.getElementById('reportArea').innerHTML='';document.body.classList.remove('printing-broadsheet');document.body.classList.add('printing-report');setTimeout(()=>{window.print();setTimeout(()=>document.body.classList.remove('printing-report'),500)},50);}
 function sendWhatsAppCurrent(){if(!requireDeveloperSection())return;let n=document.getElementById('repLearner').value;let cls=document.getElementById('cls').value,term=document.getElementById('term').value;let s=learnerSummary(cls,term,n);window.open('https://wa.me/?text='+encodeURIComponent(topMessage({name:n,cls:cls,raw:s.raw,aggr:s.aggr},term,metaStore.year||'2026/2027')),'_blank');}
 function sendSMSCurrent(){if(!requireDeveloperSection())return;let n=document.getElementById('repLearner').value;let cls=document.getElementById('cls').value,term=document.getElementById('term').value;let s=learnerSummary(cls,term,n);window.location.href='sms:?body='+encodeURIComponent(topMessage({name:n,cls:cls,raw:s.raw,aggr:s.aggr},term,metaStore.year||'2026/2027'));}
-function edit(i,f,el){if(blockIfArchive()){render();return;}if(locked){alert('Locked! Press Lock Reports to unlock');return;}let v=el.value;if(v!==''){v=Number(v);let mx=MAX[f];if(v<0)v=0;if(v>mx){v=mx;el.value=mx;alert('Maximum mark allowed is '+mx+'. Please enter a valid mark.');}}let rows=getRows();rows[i][f]=v;try{localStorage.setItem('jubilee_v2',JSON.stringify(store));}catch(e){console.warn('Local score backup could not be saved:',e.message);}scheduleCloudSave();}
-function editAtt(i,f,v){if(blockIfArchive()){render();return;}let r=getAtt();r[i][f]=v;localStorage.setItem('jubilee_att',JSON.stringify(attStore));localSave(false);renderReport();}function editName(i,el){if(blockIfArchive()){render();return;}let r=getRows();r[i].name=el.value.toUpperCase();save(false);}function editSex(i,v){if(blockIfArchive())return;let r=getRows();r[i].sex=v;save(false);}
+function edit(i,f,el){if(blockIfArchive()){render();return;}if(locked){alert('Locked! Press Lock Reports to unlock');return;}let v=el.value;if(v!==''){v=Number(v);let mx=MAX[f];if(v<0)v=0;if(v>mx){v=mx;el.value=mx;alert('Maximum mark allowed is '+mx+'. Please enter a valid mark.');}}let rows=getRows();rows[i][f]=v;try{localStorage.setItem('jubilee_v2',JSON.stringify(store));}catch(e){console.warn('Local score backup could not be saved:',e.message);}let status=document.getElementById('cloudStatus');if(status)status.textContent='Mark saved on this device — syncing to cloud…';scheduleCloudSave();}
+function editAtt(i,f,v){if(blockIfArchive()){render();return;}let r=getAtt();r[i][f]=v;localStorage.setItem('jubilee_att',JSON.stringify(attStore));localSave(false);renderReport();}function editName(i,el){
+  if(blockIfArchive()){render();return;}
+  let cls=document.getElementById('cls').value,rows=getRows(),row=rows[i];if(!row)return;
+  let oldName=row.name,newName=(el.value||'').trim().replace(/\s+/g,' ').toUpperCase();
+  if(!newName){alert('Learner name cannot be empty.');el.value=oldName;return;}
+  if(newName===oldName){el.value=oldName;return;}
+  if(DATA.some(d=>d[0]===cls&&d[1]===newName)){alert('A learner with this name already exists in '+cls+'.');el.value=oldName;return;}
+  // Update the master class list so every tab and every report uses the corrected name.
+  DATA.forEach(d=>{if(d[0]===cls&&d[1]===oldName)d[1]=newName;});
+  // Update every subject and term mark record for this learner.
+  Object.keys(store).forEach(k=>{if(k.startsWith(cls+'|'))(store[k]||[]).forEach(x=>{if(x.name===oldName)x.name=newName;});});
+  // Update AttitudePlus records across terms.
+  Object.keys(attStore).forEach(k=>{if(k.startsWith(cls+'|'))(attStore[k]||[]).forEach(x=>{if(x.name===oldName)x.name=newName;});});
+  // Keep learner photo references and repeater status attached to the same learner.
+  const oldPhoto=cls+'|'+oldName,newPhoto=cls+'|'+newName;if(photoStore[oldPhoto]){photoStore[newPhoto]=photoStore[oldPhoto];delete photoStore[oldPhoto];}
+  repeaters=(repeaters||[]).map(k=>k===oldPhoto?newPhoto:k);
+  saveDATA();localSave(false);rebuildClasses();let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();
+  let status=document.getElementById('cloudStatus');if(status)status.textContent='Learner name corrected — syncing all records…';
+}function editSex(i,v){if(blockIfArchive())return;let r=getRows();r[i].sex=v;save(false);}
 function addLearner(){if(blockIfArchive())return;let cls=document.getElementById('cls').value;let n=prompt('Enter learner full name:');if(!n)return;n=n.trim().toUpperCase();if(!n)return;if(DATA.some(d=>d[0]==cls&&d[1]==n)){alert('Learner already exists in '+cls);return;}let s=prompt('Sex M/F:','F');let sex=(s||'F').toUpperCase().startsWith('M')?'M':'F';DATA.push([cls,n,sex]);sortClassInDATA(cls);rebuildClasses();saveDATA();let rows=getRows();if(!rows.some(r=>r.name==n))rows.push({name:n,sex:sex,ind:'',grp:'',cls:'',pro:'',exm:''});rows.sort((a,b)=>a.name.localeCompare(b.name));let att=getAtt();if(!att.some(r=>r.name==n))att.push({name:n,att:'',conduct:'',attitude:'',interest:'',remarks:''});att.sort((a,b)=>a.name.localeCompare(b.name));localStorage.setItem('jubilee_att',JSON.stringify(attStore));save(false);let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();alert('Added '+n+' to '+cls+'.');}
 function deleteLearner(i){if(blockIfArchive())return;let cls=document.getElementById('cls').value;let rows=getRows();let r=rows[i];if(!r)return;let name=r.name;if(!confirm('Delete '+name+' from '+cls+'?'))return;DATA=DATA.filter(d=>!(d[0]==cls&&d[1]==name));rebuildClasses();Object.keys(store).forEach(k=>{if(k.startsWith(cls+'|')){store[k]=store[k].filter(x=>x.name!=name);}});Object.keys(attStore).forEach(k=>{if(k.startsWith(cls+'|')){attStore[k]=attStore[k].filter(x=>x.name!=name);}});saveDATA();localStorage.setItem('jubilee_att',JSON.stringify(attStore));save(false);let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();alert('Deleted '+name);}
 function save(m){localSave(m);}function saveAttitude(){if(blockIfArchive())return;localStorage.setItem('jubilee_att',JSON.stringify(attStore));localSave(false);alert('Attitude Saved');}
