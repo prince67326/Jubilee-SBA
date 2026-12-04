@@ -29,6 +29,57 @@ table{width:100%;border-collapse:collapse;background:#fff;font-size:12px}th{back
 .jubPassFill{height:100%;background:linear-gradient(90deg,#267a48,#59b783);border-radius:6px}
 .jubPassPct{text-align:right;font-size:12px;color:#315b40}
 @media(max-width:520px){.jubPassChart{padding:10px}.jubPassRow{grid-template-columns:52px minmax(60px,1fr) 42px;gap:7px}.jubPassAxis{margin-left:60px;margin-right:45px;font-size:9px}.jubPassRow>strong,.jubPassPct{font-size:11px}}
+
+/* PrinceHub mobile-responsive adjustments: presentation only; app logic is unchanged */
+@media screen and (max-width: 700px) {
+  body { padding: 8px; }
+  .topHeader { flex-wrap: wrap; align-items: center; }
+  .topHeader > * { min-width: 0; }
+  .topLogos { flex-wrap: wrap; }
+  .topLogos img { width: 54px; height: 54px; }
+  h1 { font-size: clamp(19px, 5vw, 24px); }
+  h3 { font-size: 16px; }
+  .tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .tabs button { width: 100%; min-width: 0; padding: 11px 7px; font-size: 12px; }
+  .bar { align-items: stretch; }
+  .bar > button, .bar > .btn { min-height: 40px; }
+  .card { padding: 10px; }
+  .dashCards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .dashCard { min-width: 0; padding: 10px; }
+  .dashCard b { font-size: 23px; }
+  .transcriptMeta { grid-template-columns: 1fr; gap: 6px; }
+  .repHead { gap: 8px; }
+  .repHead img { width: 58px; height: 58px; }
+  .repHead h2 { font-size: 17px; }
+  .repHead h3 { font-size: 14px; }
+  .repInfo, .repBottom { flex-wrap: wrap; }
+  .repInfo > div, .repBottom > div { min-width: 0; }
+  .repFooter { flex-wrap: wrap; }
+  .repFooter > div { min-width: 45%; }
+  /* Keep wide mark sheets readable with horizontal swipe instead of shrinking text */
+  table { display: block; width: 100%; max-width: 100%; overflow-x: auto; }
+  table th, table td { white-space: nowrap; }
+  .transcriptPage table { display: table; width: 100%; }
+  .transcriptPage { overflow-x: auto; padding: 10px; }
+  input.nameIn { min-width: 150px; }
+  select, input:not([type="checkbox"]):not([type="file"]) { max-width: 100%; }
+  .loginBox { padding: 18px; }
+  .loginBox h2 { font-size: 20px; }
+}
+@media screen and (max-width: 420px) {
+  body { padding: 6px; }
+  .tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tabs button { font-size: 11px; padding: 10px 5px; }
+  .dashCards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dashCard b { font-size: 20px; }
+  .rep { padding: 6px; font-size: 11px; }
+  .repHead img { width: 46px; height: 46px; }
+  .repHead h2 { font-size: 14px; }
+  .repHead h3 { font-size: 12px; }
+  .repHead h4 { font-size: 11px; }
+  .repFooter > div { min-width: 100%; }
+}
+
 </style></head><body>
 <div id="loginScreen"><div class="loginBox"><div class="loginLogos"><img id="loginLogo" src="jubilee-logo.png"></div><h2>JUBILEE PREPARATORY & JUNIOR HIGH SCHOOL</h2><h4>School Based Assessment System<br>Powered by PrinceHub Software</h4><div style="text-align:left"><label>Email</label><input id="loginEmail" type="email" placeholder="Enter Firebase account email" value=""><label>Password</label><input id="loginPass" type="password" placeholder="Enter password" value=""><label style="font-size:12px"><input type="checkbox" onclick="let p=document.getElementById('loginPass');p.type=p.type=='password'?'text':'password';" style="width:auto"> Show password</label></div><button class="btn" onclick="doLogin()">Login</button></div></div>
 <div id="archiveBanner">VIEWING ARCHIVE — <span id="archiveBannerYear"></span> — READ ONLY &nbsp; <button class="btn dark" onclick="exitArchive()">Exit Archive — Back to Current Year</button></div>
