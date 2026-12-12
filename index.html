@@ -198,8 +198,8 @@ let developerAuthApp;
 try { developerAuthApp = firebase.app('developerPasswordCheck'); } catch(e) { developerAuthApp = firebase.initializeApp(firebaseConfig, 'developerPasswordCheck'); }
 const CLOUD_PATH = 'jubileeSBA/state';
 const PROMO_HISTORY_PATH = 'jubileeSBA/promotionHistory';
-let cloudSyncReady=false, cloudSaveTimer=null, cloudBusy=false;
-let cloudListenerRef=null, cloudListenerHandler=null, cloudApplyingRemote=false, cloudDirty=false, lastCloudUpdatedAt=0, cloudBaseState=null;
+let cloudSyncReady=false, cloudSaveTimer=null, cloudBusy=false, cloudSavePromise=null;
+let cloudListenerRef=null, cloudListenerHandler=null, cloudApplyingRemote=false, cloudDirty=false, cloudPendingRemote=false, cloudRevision=0, lastCloudUpdatedAt=0, cloudBaseState=null;
 let loggedIn=false;let currentTab=1;let viewingArchive=null;let savedBeforeArchive=null;let locked=false;let _top10=[];
 // Firebase forbids . # $ [ ] / in object keys. Encode keys recursively,
 // including keys inside archived snapshots, and decode them after download.
@@ -221,8 +221,9 @@ function decodeFirebaseObjectKeys(value){
   }
   return value;
 }
-function cloudSnapshot(){return encodeFirebaseObjectKeys({DATA:cp(DATA),store:cp(store),attStore:cp(attStore),metaStore:cp(metaStore),blankSlots:cp(blankSlots),archiveStore:cp(archiveStore),photoStore:cp(photoStore),logoStore:cp(logoStore),repeaters:cp(repeaters||[]),updatedAt:Date.now()});}
+function cloudSnapshot(){return encodeFirebaseObjectKeys({DATA:cp(DATA),store:cp(store),attStore:cp(attStore),metaStore:cp(metaStore),blankSlots:cp(blankSlots),archiveStore:cp(archiveStore),photoStore:cp(photoStore),logoStore:cp(logoStore),repeaters:cp(repeaters||[]),promoHistory:cp(promoHistory||[]),updatedAt:Date.now()});}
 function cloudEqual(a,b){return JSON.stringify(a)===JSON.stringify(b);}
+function cloudContentEqual(a,b){const x=cp(decodeFirebaseObjectKeys(a||{})),y=cp(decodeFirebaseObjectKeys(b||{}));delete x.updatedAt;delete y.updatedAt;return cloudEqual(x,y);}
 function cloudArrayIdentity(v,i){
   if(Array.isArray(v)&&v.length>=2&&typeof v[0]==='string'&&typeof v[1]==='string')return 'student:'+v[0]+'|'+v[1];
   if(v&&typeof v==='object'&&typeof v.name==='string')return 'name:'+v.name;
@@ -281,21 +282,39 @@ function applyCloudSnapshot(raw){
   }finally{cloudApplyingRemote=false;}
 }
 function startCloudListener(){
-  stopCloudListener();cloudListenerRef=firebaseDB.ref(CLOUD_PATH);
+  stopCloudListener();
+  cloudListenerRef=firebaseDB.ref(CLOUD_PATH);
   cloudListenerHandler=snap=>{
     if(!loggedIn||!cloudSyncReady||viewingArchive||!snap.exists())return;
-    let raw=snap.val()||{},stamp=Number(raw.updatedAt)||0;
-    if(stamp<=lastCloudUpdatedAt)return;
-    if(cloudDirty||cloudBusy){let el=document.getElementById('cloudStatus');if(el)el.textContent='Saving your changes and merging updates…';return;}
-    lastCloudUpdatedAt=stamp;cloudBaseState=decodeFirebaseObjectKeys(raw);applyCloudSnapshot(raw);
-    let el=document.getElementById('cloudStatus');if(el)el.textContent='Live — updated from another teacher';
+    const raw=snap.val()||{},stamp=Number(raw.updatedAt)||0;
+    const incoming=decodeFirebaseObjectKeys(raw);
+    if(cloudContentEqual(incoming,cloudBaseState)){lastCloudUpdatedAt=Math.max(lastCloudUpdatedAt,stamp);return;}
+    if(cloudDirty||cloudBusy||cloudSavePromise){
+      cloudPendingRemote=true;
+      const el=document.getElementById('cloudStatus');
+      if(el)el.textContent='Saving your changes and checking other teachers’ updates…';
+      return;
+    }
+    lastCloudUpdatedAt=stamp;
+    cloudBaseState=decodeFirebaseObjectKeys(raw);
+    applyCloudSnapshot(raw);
+    const el=document.getElementById('cloudStatus');
+    if(el)el.textContent='Live — updated from another teacher';
   };
-  cloudListenerRef.on('value',cloudListenerHandler,err=>{console.error('Firebase live listener failed:',err);let el=document.getElementById('cloudStatus');if(el)el.textContent='Live sync disconnected';});
+  cloudListenerRef.on('value',cloudListenerHandler,err=>{
+    console.error('Firebase live listener failed:',err);
+    const el=document.getElementById('cloudStatus');
+    if(el)el.textContent='Live sync disconnected — local changes are retained';
+  });
 }
-function stopCloudListener(){if(cloudListenerRef&&cloudListenerHandler)cloudListenerRef.off('value',cloudListenerHandler);cloudListenerRef=null;cloudListenerHandler=null;}
+function stopCloudListener(){
+  if(cloudListenerRef&&cloudListenerHandler)cloudListenerRef.off('value',cloudListenerHandler);
+  cloudListenerRef=null;cloudListenerHandler=null;
+}
 async function saveCloudStateNow(){
   if(!cloudSyncReady||!loggedIn||viewingArchive)return;
-  const local=decodeFirebaseObjectKeys(cloudSnapshot()),base=cloudBaseState?cp(cloudBaseState):{};
+  const local=decodeFirebaseObjectKeys(cloudSnapshot());
+  const base=cloudBaseState?cp(cloudBaseState):{};
   const result=await firebaseDB.ref(CLOUD_PATH).transaction(current=>{
     const remote=decodeFirebaseObjectKeys(current||{});
     const merged=mergeCloudValue(base,local,remote)||{};
@@ -304,27 +323,135 @@ async function saveCloudStateNow(){
   });
   if(!result.committed)throw new Error('Firebase could not commit the merged changes. Please retry.');
   const committed=decodeFirebaseObjectKeys(result.snapshot.val()||{});
-  cloudBaseState=cp(committed);lastCloudUpdatedAt=Number(committed.updatedAt)||Date.now();
-  // Keep the separate history node in step using a transaction too.
+  // Do not advance the merge base yet: a newer keystroke may have arrived while this
+  // transaction was in flight. The queue advances the base only after a stable pass.
+  // Promotion history is also stored in its legacy dedicated node. Merge it transactionally.
   await firebaseDB.ref(PROMO_HISTORY_PATH).transaction(current=>{
-    const remote=decodeFirebaseObjectKeys(current||[]),baseHistory=base.promoHistory||[],localHistory=local.promoHistory||[];
+    const remote=decodeFirebaseObjectKeys(current||[]);
+    const baseHistory=base.promoHistory||[];
+    const localHistory=local.promoHistory||[];
     return encodeFirebaseObjectKeys(mergeCloudValue(baseHistory,localHistory,remote)||[]);
   });
-  cloudDirty=false;const localCheck=cp(local),committedCheck=cp(committed);delete localCheck.updatedAt;delete committedCheck.updatedAt;if(!cloudEqual(localCheck,committedCheck))applyCloudSnapshot(encodeFirebaseObjectKeys(committed));
-  let el=document.getElementById('cloudStatus');if(el)el.textContent='Saved to cloud — all teacher updates merged';
+  return {local,committed};
+}
+async function flushCloudSaveQueue(){
+  if(cloudSaveTimer){clearTimeout(cloudSaveTimer);cloudSaveTimer=null;}
+  if(cloudSavePromise)return cloudSavePromise;
+  cloudSavePromise=(async()=>{
+    cloudBusy=true;
+    try{
+      while(cloudDirty&&cloudSyncReady&&loggedIn&&!viewingArchive){
+        const revisionAtStart=cloudRevision;
+        const result=await saveCloudStateNow();
+        // If typing continued during the network request, leave dirty=true and save again.
+        if(cloudRevision!==revisionAtStart)continue;
+        cloudBaseState=cp(result.committed);
+        lastCloudUpdatedAt=Number(result.committed.updatedAt)||Date.now();
+        cloudDirty=false;
+        const localCheck=cp(result.local),committedCheck=cp(result.committed);
+        delete localCheck.updatedAt;delete committedCheck.updatedAt;
+        if(!cloudDirty&&cloudRevision===revisionAtStart&&!cloudEqual(localCheck,committedCheck)){
+          applyCloudSnapshot(encodeFirebaseObjectKeys(result.committed));
+        }
+      }
+      // A listener event received during a save is not discarded. Read the latest
+      // committed state after our own queue is clean, then apply it if it is newer.
+      if(cloudPendingRemote&&cloudSyncReady&&loggedIn&&!cloudDirty&&!viewingArchive){
+        cloudPendingRemote=false;
+        const latest=await firebaseDB.ref(CLOUD_PATH).once('value');
+        if(latest.exists()){
+          const raw=latest.val()||{},stamp=Number(raw.updatedAt)||0;
+          const incoming=decodeFirebaseObjectKeys(raw);
+          if(!cloudContentEqual(incoming,cloudBaseState)&&!cloudDirty){
+            lastCloudUpdatedAt=Math.max(lastCloudUpdatedAt,stamp);
+            cloudBaseState=incoming;
+            applyCloudSnapshot(raw);
+          }else{lastCloudUpdatedAt=Math.max(lastCloudUpdatedAt,stamp);}
+        }
+      }
+      const el=document.getElementById('cloudStatus');
+      if(el&&cloudSyncReady&&loggedIn&&!cloudDirty)el.textContent='Saved to cloud — live teacher updates checked';
+    }finally{
+      cloudBusy=false;
+      cloudSavePromise=null;
+      if(!cloudDirty&&cloudSaveTimer){clearTimeout(cloudSaveTimer);cloudSaveTimer=null;}
+    }
+  })();
+  return cloudSavePromise;
 }
 function scheduleCloudSave(){
   if(cloudApplyingRemote||!cloudSyncReady||!loggedIn||viewingArchive)return;
-  cloudDirty=true;let el=document.getElementById('cloudStatus');if(el)el.textContent='Saving…';
-  clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(async()=>{
-    try{cloudBusy=true;await saveCloudStateNow();}
-    catch(e){let status=document.getElementById('cloudStatus');if(status)status.textContent='Cloud save failed — changes remain on this device';console.error('Firebase merged save failed:',e);}
-    finally{cloudBusy=false;}
+  cloudRevision++;
+  cloudDirty=true;
+  const el=document.getElementById('cloudStatus');
+  if(el)el.textContent='Saving…';
+  clearTimeout(cloudSaveTimer);
+  cloudSaveTimer=setTimeout(()=>{
+    flushCloudSaveQueue().catch(e=>{
+      const status=document.getElementById('cloudStatus');
+      if(status)status.textContent='Cloud save failed — changes remain on this device; retry needed';
+      console.error('Firebase queued save failed:',e);
+    });
   },700);
 }
-async function loadOrCreateCloudState(){let ref=firebaseDB.ref(CLOUD_PATH);let snap=await ref.once('value');let historySnap=await firebaseDB.ref(PROMO_HISTORY_PATH).once('value');if(snap.exists()){let d=decodeFirebaseObjectKeys(snap.val()||{});if(Array.isArray(d.DATA)){DATA=d.DATA;}store=d.store||{};attStore=d.attStore||{};metaStore=d.metaStore||metaStore;blankSlots=d.blankSlots||{};archiveStore=d.archiveStore||{};photoStore=d.photoStore||{};logoStore=d.logoStore||{};repeaters=d.repeaters||[];promoHistory=historySnap.exists()?decodeFirebaseObjectKeys(historySnap.val()||[]):(d.promoHistory||[]);if(!historySnap.exists()&&promoHistory.length){await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));}else{if(historySnap.exists())promoHistory=decodeFirebaseObjectKeys(historySnap.val()||[]);await ref.set(cloudSnapshot());await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));}cloudSyncReady=true;cloudBaseState=snap.exists()?decodeFirebaseObjectKeys(snap.val()||{}):decodeFirebaseObjectKeys(cloudSnapshot());lastCloudUpdatedAt=Number((snap.val()||{}).updatedAt)||0;localSave(false);saveDATA();cloudDirty=false;try{localStorage.removeItem('jubilee_promotion_history');localStorage.removeItem('jubilee_promotion_backup');localStorage.removeItem('jubilee_archive');}catch(e){}rebuildClasses();buildAcademicYears();refreshArchiveSelect();let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();startCloudListener();let el=document.getElementById('cloudStatus');if(el)el.textContent='Connected — live sync active';}
+async function loadOrCreateCloudState(){
+  const ref=firebaseDB.ref(CLOUD_PATH);
+  const snap=await ref.once('value');
+  const historySnap=await firebaseDB.ref(PROMO_HISTORY_PATH).once('value');
+  if(snap.exists()){
+    const d=decodeFirebaseObjectKeys(snap.val()||{});
+    if(Array.isArray(d.DATA))DATA=d.DATA;
+    store=d.store||{};attStore=d.attStore||{};metaStore=d.metaStore||metaStore;
+    blankSlots=d.blankSlots||{};archiveStore=d.archiveStore||{};photoStore=d.photoStore||{};
+    logoStore=d.logoStore||{};repeaters=d.repeaters||[];
+    promoHistory=historySnap.exists()?decodeFirebaseObjectKeys(historySnap.val()||[]):(d.promoHistory||[]);
+    if(!historySnap.exists()&&promoHistory.length)await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));
+  }else{
+    if(historySnap.exists())promoHistory=decodeFirebaseObjectKeys(historySnap.val()||[]);
+    await ref.set(cloudSnapshot());
+    await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));
+  }
+  cloudSyncReady=true;
+  cloudBaseState=snap.exists()?decodeFirebaseObjectKeys(snap.val()||{}):decodeFirebaseObjectKeys(cloudSnapshot());
+  lastCloudUpdatedAt=Number((snap.val()||{}).updatedAt)||0;
+  cloudDirty=false;cloudPendingRemote=false;cloudRevision=0;
+  // Refresh the offline recovery cache without scheduling another cloud write.
+  try{
+    localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));
+    localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));
+    localStorage.setItem('jubilee_v2',JSON.stringify(store));
+    localStorage.setItem('jubilee_att',JSON.stringify(attStore));
+    localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));
+    localStorage.setItem('jubilee_logos',JSON.stringify(logoStore));
+    localStorage.setItem('jubilee_blanks',JSON.stringify(blankSlots));
+    localStorage.setItem('jubilee_photos',JSON.stringify(photoStore));
+    localStorage.setItem('jubilee_repeaters',JSON.stringify(repeaters));
+  }catch(e){console.warn('Local recovery cache could not be fully refreshed:',e);}
+  try{localStorage.removeItem('jubilee_promotion_history');localStorage.removeItem('jubilee_promotion_backup');localStorage.removeItem('jubilee_archive');}catch(e){}
+  rebuildClasses();buildAcademicYears();refreshArchiveSelect();
+  const sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';
+  render();startCloudListener();
+  const el=document.getElementById('cloudStatus');if(el)el.textContent='Connected — live sync active';
+}
 async function doLogin(){let em=(document.getElementById('loginEmail').value||'').trim();let pw=document.getElementById('loginPass').value||'';if(!em||!pw){alert('Please enter the Firebase account email and password.');return;}try{await firebaseAuth.signInWithEmailAndPassword(em,pw);loggedIn=true;document.getElementById('loginScreen').style.display='none';let el=document.getElementById('cloudStatus');if(el)el.textContent='Connecting to online records…';await loadOrCreateCloudState();showTab(1,null);}catch(e){loggedIn=false;alert('Login or cloud connection failed: '+(e.code==='auth/invalid-credential'?'The email or password is incorrect.':e.message));}}
-async function doLogout(){developerSectionAccess=false;loggedIn=false;stopCloudListener();cloudSyncReady=false;cloudDirty=false;clearTimeout(cloudSaveTimer);document.getElementById('loginPass').value='';document.getElementById('loginScreen').style.display='flex';try{await firebaseAuth.signOut();}catch(e){console.error(e);}showTab(1,null);}
+async function doLogout(){
+  if(cloudSaveTimer){clearTimeout(cloudSaveTimer);cloudSaveTimer=null;}
+  if((cloudDirty||cloudSavePromise)&&cloudSyncReady&&loggedIn){
+    try{await flushCloudSaveQueue();}
+    catch(e){
+      const status=document.getElementById('cloudStatus');
+      if(status)status.textContent='Logout paused — unsent changes could not reach the cloud';
+      alert('Your latest changes could not be confirmed as saved online. Please keep this page open and try again before logging out.');
+      return;
+    }
+  }
+  developerSectionAccess=false;loggedIn=false;cloudSyncReady=false;cloudDirty=false;cloudPendingRemote=false;
+  stopCloudListener();clearTimeout(cloudSaveTimer);cloudSaveTimer=null;
+  document.getElementById('loginPass').value='';
+  document.getElementById('loginScreen').style.display='flex';
+  try{await firebaseAuth.signOut();}catch(e){console.error(e);}
+  showTab(1,null);
+}
 function isOld(c){return String(c||'').startsWith('OLD STUDENTS');}
 function blockIfArchive(){if(viewingArchive){alert('READ ONLY — Archive view. Press Exit Archive first.');return true;}return false;}
 function rebuildClasses(){let base=['KG1','KG2','BS1','BS2','BS3','BS4','BS5','BS6','JHS1','JHS2','JHS3'];let extra=[...new Set(DATA.map(d=>d[0]))].filter(c=>!isOld(c)&&!base.includes(c));classes=base.concat(extra);let clsEl=document.getElementById('cls');if(clsEl){let cur=clsEl.value;clsEl.innerHTML=classes.map(c=>'<option>'+c+'</option>').join('');if(cur&&classes.includes(cur))clsEl.value=cur;else if(!classes.includes(cur))clsEl.value=base[0];}}
@@ -333,17 +460,27 @@ function onClassChange(){syncSubjects(false);let sel=document.getElementById('re
 function fixBlankSlots(){let all=['KG1','KG2','BS1','BS2','BS3','BS4','BS5','BS6','JHS1','JHS2','JHS3'];all.forEach(c=>{let has=DATA.some(d=>d[0]==c);blankSlots[c]=has?0:40;});saveBlanks();}
 function toggleLock(){locked=!locked;alert(locked?'Reports LOCKED. Marks cannot be edited.':'Reports UNLOCKED.');render();}
 function printBroadsheet(){document.body.classList.remove('printing-report');document.body.classList.add('printing-broadsheet');setTimeout(()=>{window.print();setTimeout(()=>document.body.classList.remove('printing-broadsheet'),500)},50);}
-async function doLogout(){developerSectionAccess=false;loggedIn=false;cloudSyncReady=false;clearTimeout(cloudSaveTimer);document.getElementById('loginPass').value='';document.getElementById('loginScreen').style.display='flex';try{await firebaseAuth.signOut();}catch(e){console.error(e);}showTab(1,null);}
 function lockAll(){developerSectionAccess=false;currentTab=1;showTab(1,null);alert('Returned to the main score sheet. Use Logout to end the authenticated session.');}
 function snap(){let o={};o.DATA=cp(DATA);o.store=cp(store);o.attStore=cp(attStore);o.blankSlots=cp(blankSlots);o.metaStore=cp(metaStore);o.year=metaStore.year||'2026/2027';o.when=new Date().toLocaleString();return o;}
 function unsnap(s){if(!s||!s.DATA)return;DATA.length=0;s.DATA.forEach(d=>DATA.push(d));if(s.store)store=s.store;if(s.attStore)attStore=s.attStore;if(s.blankSlots)blankSlots=s.blankSlots;if(s.metaStore)metaStore=s.metaStore;if(s.year){metaStore.year=s.year;metaStore.academicYear=s.year;}}
-function localSave(m){if(viewingArchive){if(m)alert('READ ONLY — Archive view. Press Exit Archive first.');return;}try{localStorage.setItem('jubilee_v2',JSON.stringify(store));localStorage.setItem('jubilee_att',JSON.stringify(attStore));localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));localStorage.setItem('jubilee_logos',JSON.stringify(logoStore));localStorage.setItem('jubilee_blanks',JSON.stringify(blankSlots));localStorage.setItem('jubilee_photos',JSON.stringify(photoStore));}catch(e){console.warn('Some local backup data could not be saved:',e.message);}let el=document.getElementById('cloudStatus');if(el)el.textContent=cloudSyncReady?'Syncing…':'Saved on this device';scheduleCloudSave();if(m)alert(cloudSyncReady?'Saved and syncing online.':'Saved on this device; online sync starts after login.');}
-function saveDATA(){if(viewingArchive)return;try{localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));}catch(e){}scheduleCloudSave();}
+function persistLocalRecoveryCache(){try{localStorage.setItem('jubilee_v2',JSON.stringify(store));localStorage.setItem('jubilee_att',JSON.stringify(attStore));localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));localStorage.setItem('jubilee_logos',JSON.stringify(logoStore));localStorage.setItem('jubilee_blanks',JSON.stringify(blankSlots));localStorage.setItem('jubilee_photos',JSON.stringify(photoStore));localStorage.setItem('jubilee_data_all',JSON.stringify(DATA));localStorage.setItem('jubilee_data_promoted',JSON.stringify(DATA));localStorage.setItem('jubilee_repeaters',JSON.stringify(repeaters||[]));}catch(e){console.warn('Some local recovery data could not be saved:',e.message);}}
+function localSave(m){if(viewingArchive){if(m)alert('READ ONLY — Archive view. Press Exit Archive first.');return;}persistLocalRecoveryCache();let el=document.getElementById('cloudStatus');if(el)el.textContent=cloudSyncReady?'Syncing…':'Saved on this device';scheduleCloudSave();if(m)alert(cloudSyncReady?'Saved and syncing online.':'Saved on this device; online sync starts after login.');}
+function saveDATA(){if(viewingArchive)return;persistLocalRecoveryCache();scheduleCloudSave();}
 function sortClassInDATA(cls){let mine=DATA.filter(d=>d[0]==cls).sort((a,b)=>a[1].localeCompare(b[1]));let others=DATA.filter(d=>d[0]!=cls);DATA=others.concat(mine);}
 function nextYear(y){let m=String(y||'').match(/(\d{4})\s*\/\s*(\d{4})/);if(!m)return y;return (parseInt(m[1],10)+1)+'/'+(parseInt(m[2],10)+1);}
-function saveBlanks(){if(viewingArchive)return;try{localStorage.setItem('jubilee_blanks',JSON.stringify(blankSlots));}catch(e){}scheduleCloudSave();}
+function saveBlanks(){if(viewingArchive)return;try{localStorage.setItem('jubilee_blanks',JSON.stringify(blankSlots));}catch(e){console.warn('Blank-space recovery cache failed:',e);}scheduleCloudSave();}
 function saveArchiveStore(){scheduleCloudSave();}
-async function savePromoHistory(){if(!cloudSyncReady||!loggedIn){scheduleCloudSave();return;}await firebaseDB.ref(PROMO_HISTORY_PATH).set(encodeFirebaseObjectKeys(promoHistory));scheduleCloudSave();}
+async function savePromoHistory(){
+  try{localStorage.setItem('jubilee_promotion_history',JSON.stringify(promoHistory));}catch(e){console.warn('Promotion-history recovery cache failed:',e);}
+  if(!cloudSyncReady||!loggedIn){scheduleCloudSave();return;}
+  const baseHistory=cloudBaseState?cp(cloudBaseState.promoHistory||[]):[];
+  const result=await firebaseDB.ref(PROMO_HISTORY_PATH).transaction(current=>{
+    const remote=decodeFirebaseObjectKeys(current||[]);
+    return encodeFirebaseObjectKeys(mergeCloudValue(baseHistory,cp(promoHistory||[]),remote)||[]);
+  });
+  if(!result.committed)throw new Error('Firebase could not commit promotion history.');
+  scheduleCloudSave();
+}
 function renderPromoHistory(){let el=document.getElementById('promoHistoryArea');if(!el)return;if(!promoHistory.length){el.innerHTML='<b>Promotion History:</b> No promotions yet. Start year is '+(metaStore.year||'');return;}let h='<b>Promotion History — '+promoHistory.length+' saved:</b><br>';promoHistory.forEach((bk,i)=>{h+=(i+1)+'. '+(bk.from||bk.year||'')+' to '+(bk.to||nextYear(bk.year||''))+' — '+(bk.when||'')+'<br>';});h+='<b>Start year:</b> '+(promoHistory[0].from||promoHistory[0].year||'')+' | <b>Current:</b> '+(metaStore.year||'');el.innerHTML=h;}
 function refreshArchiveSelect(){let s=document.getElementById('archiveYear');if(!s)return;let years=Object.keys(archiveStore).sort();let cur=s.value;s.innerHTML='<option value="">-- Select past year --</option>'+years.map(y=>'<option>'+y+'</option>').join('');if(cur&&archiveStore[cur])s.value=cur;}
 function enterArchiveView(y){let a=archiveStore[y];if(!a){alert('No archive for '+y);return;}if(viewingArchive===y){showTab(1,null);return;}if(viewingArchive&&savedBeforeArchive){exitArchiveSilent();}savedBeforeArchive=snap();DATA.length=0;a.DATA.forEach(d=>DATA.push(d));store=cp(a.store||{});attStore=cp(a.attStore||{});blankSlots=cp(a.blankSlots||{});metaStore.year=y;metaStore.academicYear=y;viewingArchive=y;rebuildClasses();document.getElementById('cls').innerHTML=classes.map(c=>'<option>'+c+'</option>').join('');document.getElementById('archiveBanner').style.display='block';document.getElementById('archiveBannerYear').innerText=y;let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';buildAcademicYears();render();showTab(1,null);}
@@ -438,7 +575,32 @@ function loadMeta(){if(metaStore.vac)document.getElementById('vacDate').value=me
 function getBroadList(){let mode=document.getElementById('broadMode').value;let term=document.getElementById('term').value;let entries=[];if(mode=='single'){let cls=document.getElementById('cls').value;DATA.filter(d=>d[0]==cls).forEach(d=>entries.push({cls:cls,name:d[1]}));}else if(mode=='kg'){['KG1','KG2'].forEach(cls=>{DATA.filter(d=>d[0]==cls).forEach(d=>entries.push({cls:cls,name:d[1]}));});}else if(mode=='primary'){['BS1','BS2','BS3','BS4','BS5','BS6'].forEach(cls=>{DATA.filter(d=>d[0]==cls).forEach(d=>entries.push({cls:cls,name:d[1]}));});}else if(mode=='jhs'){['JHS1','JHS2','JHS3'].forEach(cls=>{DATA.filter(d=>d[0]==cls).forEach(d=>entries.push({cls:cls,name:d[1]}));});}else{DATA.filter(d=>!isOld(d[0])).forEach(d=>entries.push({cls:d[0],name:d[1]}));}entries.sort((a,b)=>a.name.localeCompare(b.name));let list=entries.map(e=>{let s=learnerSummary(e.cls,term,e.name);return {cls:e.cls,name:e.name,aggr:s.aggr,has:s.has,marks:s.marks,grades:s.grades,total:s.total,raw:s.raw,subs:s.subs};});let withMarks=[...list].filter(x=>x.has).sort((a,b)=>a.aggr-b.aggr);let posMap={};withMarks.forEach((r,i)=>{if(i==0)posMap[r.cls+'|'+r.name]=1;else if(r.aggr!==withMarks[i-1].aggr)posMap[r.cls+'|'+r.name]=i+1;else posMap[r.cls+'|'+r.name]=posMap[withMarks[i-1].cls+'|'+withMarks[i-1].name];});list.forEach(r=>{r.pos=r.has?posMap[r.cls+'|'+r.name]:null;});return list;}
 function calcCoreBest(cls,term,name){let subs=subjectsForClass(cls);let core=subs.slice(0,4).map(s=>s.full);let others=subs.slice(4).map(s=>s.full);let coreMarks=core.map(s=>{let m=getScoreFor(cls,s,term,name);return m?m.total:0});let coreGrades=core.map(s=>{let m=getScoreFor(cls,s,term,name);return m?beceGrade(m.total):9});let otherList=others.map(s=>{let m=getScoreFor(cls,s,term,name);return {subj:s,mark:m?m.total:0,grade:m?beceGrade(m.total):9}});otherList.sort((a,b)=>a.grade-b.grade||b.mark-a.mark);let best2=otherList.slice(0,2);let rawScore=coreMarks.reduce((a,b)=>a+b,0)+best2.reduce((a,b)=>a+b.mark,0);let aggr=coreGrades.reduce((a,b)=>a+b,0)+best2.reduce((a,b)=>a+b.grade,0);let totalScore=subs.reduce((sum,s)=>{let m=getScoreFor(cls,s.full,term,name);return sum+(m?m.total:0)},0);return {rawScore,aggr,best2,coreMarks,coreGrades,totalScore};}
 function fillBlankSlot(cls,el,sexSel){if(blockIfArchive()){el.value='';return;}let n=(el.value||'').trim().toUpperCase();if(!n)return;if(DATA.some(d=>d[0]==cls&&d[1]==n)){alert('Already exists');el.value='';return;}let sex=sexSel?sexSel.value:'F';DATA.push([cls,n,sex]);sortClassInDATA(cls);blankSlots[cls]=Math.max(0,(blankSlots[cls]||0)-1);saveBlanks();saveDATA();render();}
-function render(){syncSubjects(true);let rows=getRows();let q=(document.getElementById('search').value||'').toLowerCase();let filt=rows.map((r,i)=>{let o={name:r.name,sex:r.sex,ind:r.ind,grp:r.grp,cls:r.cls,pro:r.pro,exm:r.exm,_i:i};return o;}).filter(r=>r.name.toLowerCase().includes(q));let calc=filt.map(r=>{let t=(+r.ind||0)+(+r.grp||0)+(+r.cls||0)+(+r.pro||0);return {name:r.name,sex:r.sex,ind:r.ind,grp:r.grp,cls:r.cls,pro:r.pro,exm:r.exm,_i:r._i,ttl:t,m50:t/2,e50:(+r.exm||0)/2,all:t/2+(+r.exm||0)/2}});let srt=[...calc].sort((a,b)=>b.all-a.all);let pm={};srt.forEach((r,i)=>{pm[r._i]=i==0?1:(r.all==srt[i-1].all?pm[srt[i-1]._i]:i+1)});let curCls=document.getElementById('cls').value;document.getElementById('title').innerText='Total: '+rows.length+' '+curCls+' - '+document.getElementById('subj').value+' - '+document.getElementById('term').value+((blankSlots[curCls]||0)?' + '+blankSlots[curCls]+' blank spaces':'')+(viewingArchive?' — VIEWING ARCHIVE '+viewingArchive+' (Read Only)':'');let tbodyHtml=calc.map((r,idx)=>{let g=grade(r.all);return '<tr><td>'+(idx+1)+'</td><td class="name"><input class="nameIn" value="'+r.name+'" onchange="editName('+r._i+',this)"></td><td><select onchange="editSex('+r._i+',this.value)"><option '+(r.sex=='M'?'selected':'')+'>M</option><option '+(r.sex=='F'?'selected':'')+'>F</option></select></td><td><input class="cell" type="number" data-assessment="ind" data-learner-index="'+r._i+'" value="'+r.ind+'" oninput="edit('+r._i+',\'ind\',this)" onblur="render()"></td><td><input class="cell" type="number" data-assessment="grp" data-learner-index="'+r._i+'" value="'+r.grp+'" oninput="edit('+r._i+',\'grp\',this)" onblur="render()"></td><td><input class="cell" type="number" data-assessment="cls" data-learner-index="'+r._i+'" value="'+r.cls+'" oninput="edit('+r._i+',\'cls\',this)" onblur="render()"></td><td><input class="cell" type="number" data-assessment="pro" data-learner-index="'+r._i+'" value="'+r.pro+'" oninput="edit('+r._i+',\'pro\',this)" onblur="render()"></td><td>'+r.ttl+'</td><td>'+r.m50.toFixed(1)+'</td><td><input class="cell" type="number" data-assessment="exm" data-learner-index="'+r._i+'" value="'+r.exm+'" oninput="edit('+r._i+',\'exm\',this)" onblur="render()"></td><td>'+r.e50.toFixed(1)+'</td><td><b>'+r.all.toFixed(1)+'</b></td><td>'+pm[r._i]+(pm[r._i]==1?'st':pm[r._i]==2?'nd':pm[r._i]==3?'rd':'th')+'</td><td>'+g[0]+'</td><td>'+g[1]+'</td><td><button class="btn red small" onclick="deleteLearner('+r._i+')">Delete</button></td></tr>'}).join('');let blanks=blankSlots[curCls]||0;if(blanks>0&&!q&&!viewingArchive){for(let b=0;b<blanks;b++){tbodyHtml+='<tr class="blankRow"><td>'+(rows.length+b+1)+'</td><td class="name"><input class="nameIn" placeholder="Type new name here..." onchange="fillBlankSlot(\''+curCls+'\',this,this.parentElement.nextElementSibling.querySelector(\'select\'))"></td><td><select><option>F</option><option>M</option></select></td><td colspan="13" style="text-align:left">Blank space '+(b+1)+' / '+blanks+' — 40 spaces per class</td><td>-</td></tr>';}}document.getElementById('tbody').innerHTML=tbodyHtml;let att=getAtt();document.getElementById('attTitle').innerText=curCls+' - '+document.getElementById('term').value+(viewingArchive?' — ARCHIVE '+viewingArchive:'');document.getElementById('attBody').innerHTML=att.map((r,i)=>'<tr><td>'+(i+1)+'</td><td class="name">'+r.name+'</td><td><input class="cell" value="'+(r.att||'')+'" oninput="editAtt('+i+',\'att\',this.value)" placeholder="e.g. 45/60"></td><td>'+attSelect(i,'conduct',r.conduct||'',CONDUCT_OPTIONS)+'</td><td>'+attSelect(i,'attitude',r.attitude||'',ATTITUDE_OPTIONS)+'</td><td>'+attSelect(i,'interest',r.interest||'',INTEREST_OPTIONS)+'</td><td>'+attSelect(i,'remarks',r.remarks||'',REMARK_OPTIONS)+'</td></tr>').join('');let cls=curCls,term=document.getElementById('term').value;let transSel=document.getElementById('transLearner');if(transSel)refreshTranscriptLearners();let bl=getBroadList();let mode=document.getElementById('broadMode').value;let titleText=mode=='single'?cls+' - '+term+' - Roll: '+bl.length:mode=='kg'?'KG COMBINED - '+term+' - Roll: '+bl.length:mode=='primary'?'PRIMARY COMBINED BS1-BS6 - '+term+' - Roll: '+bl.length:mode=='jhs'?'JHS COMBINED - '+term+' - Roll: '+bl.length:'WHOLE SCHOOL COMBINED (Active Only) - '+term+' - Roll: '+bl.length;if(viewingArchive)titleText+=' — ARCHIVE '+viewingArchive;document.getElementById('broadTitle').innerText=titleText;
+function refreshVisibleMarkCalculations(){
+  const body=document.getElementById('tbody');if(!body)return;
+  const trs=[...body.querySelectorAll('tr')].filter(tr=>tr.querySelector('input[data-assessment]'));
+  const visible=[];
+  trs.forEach(tr=>{
+    const input=tr.querySelector('input[data-assessment]');
+    const index=Number(input&&input.dataset.learnerIndex);
+    const row=getRows()[index];if(!row)return;
+    const total=(Number(row.ind)||0)+(Number(row.grp)||0)+(Number(row.cls)||0)+(Number(row.pro)||0);
+    const exam=Number(row.exm)||0;
+    visible.push({tr,index,total,m50:total/2,e50:exam/2,all:total/2+exam/2});
+  });
+  const ranked=[...visible].sort((a,b)=>b.all-a.all);
+  const positions=new Map();
+  ranked.forEach((r,i)=>positions.set(r.index,i===0?1:(r.all===ranked[i-1].all?positions.get(ranked[i-1].index):i+1)));
+  visible.forEach(r=>{
+    const cells=r.tr.cells;if(!cells||cells.length<15)return;
+    cells[7].textContent=r.total;
+    cells[8].textContent=r.m50.toFixed(1);
+    cells[10].textContent=r.e50.toFixed(1);
+    cells[11].innerHTML='<b>'+r.all.toFixed(1)+'</b>';
+    const pos=positions.get(r.index);cells[12].textContent=pos+(pos===1?'st':pos===2?'nd':pos===3?'rd':'th');
+    const g=grade(r.all);cells[13].textContent=g[0];cells[14].textContent=g[1];
+  });
+}
+function render(){syncSubjects(true);let rows=getRows();let q=(document.getElementById('search').value||'').toLowerCase();let filt=rows.map((r,i)=>{let o={name:r.name,sex:r.sex,ind:r.ind,grp:r.grp,cls:r.cls,pro:r.pro,exm:r.exm,_i:i};return o;}).filter(r=>r.name.toLowerCase().includes(q));let calc=filt.map(r=>{let t=(+r.ind||0)+(+r.grp||0)+(+r.cls||0)+(+r.pro||0);return {name:r.name,sex:r.sex,ind:r.ind,grp:r.grp,cls:r.cls,pro:r.pro,exm:r.exm,_i:r._i,ttl:t,m50:t/2,e50:(+r.exm||0)/2,all:t/2+(+r.exm||0)/2}});let srt=[...calc].sort((a,b)=>b.all-a.all);let pm={};srt.forEach((r,i)=>{pm[r._i]=i==0?1:(r.all==srt[i-1].all?pm[srt[i-1]._i]:i+1)});let curCls=document.getElementById('cls').value;document.getElementById('title').innerText='Total: '+rows.length+' '+curCls+' - '+document.getElementById('subj').value+' - '+document.getElementById('term').value+((blankSlots[curCls]||0)?' + '+blankSlots[curCls]+' blank spaces':'')+(viewingArchive?' — VIEWING ARCHIVE '+viewingArchive+' (Read Only)':'');let tbodyHtml=calc.map((r,idx)=>{let g=grade(r.all);return '<tr><td>'+(idx+1)+'</td><td class="name"><input class="nameIn" value="'+r.name+'" onchange="editName('+r._i+',this)"></td><td><select onchange="editSex('+r._i+',this.value)"><option '+(r.sex=='M'?'selected':'')+'>M</option><option '+(r.sex=='F'?'selected':'')+'>F</option></select></td><td><input class="cell" type="number" data-assessment="ind" data-learner-index="'+r._i+'" value="'+r.ind+'" oninput="edit('+r._i+',\'ind\',this)"></td><td><input class="cell" type="number" data-assessment="grp" data-learner-index="'+r._i+'" value="'+r.grp+'" oninput="edit('+r._i+',\'grp\',this)"></td><td><input class="cell" type="number" data-assessment="cls" data-learner-index="'+r._i+'" value="'+r.cls+'" oninput="edit('+r._i+',\'cls\',this)"></td><td><input class="cell" type="number" data-assessment="pro" data-learner-index="'+r._i+'" value="'+r.pro+'" oninput="edit('+r._i+',\'pro\',this)"></td><td>'+r.ttl+'</td><td>'+r.m50.toFixed(1)+'</td><td><input class="cell" type="number" data-assessment="exm" data-learner-index="'+r._i+'" value="'+r.exm+'" oninput="edit('+r._i+',\'exm\',this)"></td><td>'+r.e50.toFixed(1)+'</td><td><b>'+r.all.toFixed(1)+'</b></td><td>'+pm[r._i]+(pm[r._i]==1?'st':pm[r._i]==2?'nd':pm[r._i]==3?'rd':'th')+'</td><td>'+g[0]+'</td><td>'+g[1]+'</td><td><button class="btn red small" onclick="deleteLearner('+r._i+')">Delete</button></td></tr>'}).join('');let blanks=blankSlots[curCls]||0;if(blanks>0&&!q&&!viewingArchive){for(let b=0;b<blanks;b++){tbodyHtml+='<tr class="blankRow"><td>'+(rows.length+b+1)+'</td><td class="name"><input class="nameIn" placeholder="Type new name here..." onchange="fillBlankSlot(\''+curCls+'\',this,this.parentElement.nextElementSibling.querySelector(\'select\'))"></td><td><select><option>F</option><option>M</option></select></td><td colspan="13" style="text-align:left">Blank space '+(b+1)+' / '+blanks+' — 40 spaces per class</td><td>-</td></tr>';}}document.getElementById('tbody').innerHTML=tbodyHtml;let att=getAtt();document.getElementById('attTitle').innerText=curCls+' - '+document.getElementById('term').value+(viewingArchive?' — ARCHIVE '+viewingArchive:'');document.getElementById('attBody').innerHTML=att.map((r,i)=>'<tr><td>'+(i+1)+'</td><td class="name">'+r.name+'</td><td><input class="cell" value="'+(r.att||'')+'" oninput="editAtt('+i+',\'att\',this.value)" placeholder="e.g. 45/60"></td><td>'+attSelect(i,'conduct',r.conduct||'',CONDUCT_OPTIONS)+'</td><td>'+attSelect(i,'attitude',r.attitude||'',ATTITUDE_OPTIONS)+'</td><td>'+attSelect(i,'interest',r.interest||'',INTEREST_OPTIONS)+'</td><td>'+attSelect(i,'remarks',r.remarks||'',REMARK_OPTIONS)+'</td></tr>').join('');let cls=curCls,term=document.getElementById('term').value;let transSel=document.getElementById('transLearner');if(transSel)refreshTranscriptLearners();let bl=getBroadList();let mode=document.getElementById('broadMode').value;let titleText=mode=='single'?cls+' - '+term+' - Roll: '+bl.length:mode=='kg'?'KG COMBINED - '+term+' - Roll: '+bl.length:mode=='primary'?'PRIMARY COMBINED BS1-BS6 - '+term+' - Roll: '+bl.length:mode=='jhs'?'JHS COMBINED - '+term+' - Roll: '+bl.length:'WHOLE SCHOOL COMBINED (Active Only) - '+term+' - Roll: '+bl.length;if(viewingArchive)titleText+=' — ARCHIVE '+viewingArchive;document.getElementById('broadTitle').innerText=titleText;
 let headSubs = (mode=='single') ? subjectsForClass(cls) : (mode=='kg' ? subjectsForClass('KG1') : (mode=='primary' ? subjectsForClass('BS1') : (mode=='jhs' ? subjectsForClass('JHS1') : subjectsForClass(cls))));
 document.getElementById('broadHead').innerHTML='<tr><th rowspan="2">NAME</th>'+headSubs.map(s=>'<th colspan="2">'+s.code+'</th>').join('')+'<th rowspan="2">TOTAL</th><th rowspan="2">AGGR</th><th rowspan="2">RawScore</th><th rowspan="2">POSITION</th><th rowspan="2">CLASS</th></tr><tr>'+headSubs.map(s=>'<th>MARK</th><th>GRD</th>').join('')+'</tr>';
 document.getElementById('broadBody').innerHTML=bl.map((r,i)=>{let cells='';headSubs.forEach(hs=>{let idx=r.subs.findIndex(s=>s.full===hs.full);let m=idx>=0?r.marks[idx]:null;let g=idx>=0?r.grades[idx]:null;cells+='<td>'+(m==null?'-':m.toFixed(1))+'</td><td>'+(g==null?'-':g)+'</td>';});return '<tr><td class="name">'+r.name+'</td>'+cells+'<td>'+(r.has?r.total.toFixed(1):'-')+'</td><td>'+(r.has?r.aggr:'-')+'</td><td>'+(r.has?r.raw.toFixed(1):'-')+'</td><td>'+(r.has?suffix(r.pos):'-')+'</td><td>'+r.cls+'</td></tr>'}).join('');let passCount=bl.filter(r=>r.has&&r.aggr<=30).length;let pct=bl.length?((passCount/bl.length)*100).toFixed(1):'0.0';document.getElementById('overallPass').innerText='Overall % Pass by AGGR 30 or Better: '+pct+'% ('+passCount+' / '+bl.length+')';let subjNames=headSubs.map(s=>s.full);let subjRows=subjNames.map((sn,si)=>{let counts=[0,0,0,0,0,0,0,0,0];let pass=0;bl.forEach(r=>{let gidx=r.subs.findIndex(s=>s.full===sn);let g=gidx>=0?r.grades[gidx]:null;if(g!=null){counts[g-1]++;if(g<=6)pass++;}});return '<tr><td style="text-align:left">'+sn+'</td>'+counts.map(c=>'<td>'+c+'</td>').join('')+'<td><b>'+pass+'</b></td></tr>'}).join('');document.getElementById('gradesBySubject').innerHTML='<h3>GRADES & PASS BY SUBJECT</h3><table><thead><tr><th>SUBJECT</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th><th>9</th><th>PASS (1-6)</th></tr></thead><tbody>'+subjRows+'</tbody></table>';document.getElementById('broadDate').innerText=new Date().toLocaleDateString('en-GB',{day:'numeric',month:'long',year:'numeric'});let sel=document.getElementById('repLearner');if(sel.options.length==0||sel.dataset.cls!=cls||sel.options.length!=rows.length){sel.dataset.cls=cls;sel.innerHTML=rows.map(r=>'<option>'+r.name+'</option>').join('');}loadMeta();updateLogoStatus();refreshArchiveSelect();renderPromoHistory();renderReport();renderDashboard();}
@@ -454,7 +616,7 @@ function prevLearner(){let s=document.getElementById('repLearner');if(s.selected
 function printAll(){if(!requireDeveloperSection())return;let cls=document.getElementById('cls').value;let ns=DATA.filter(d=>d[0]==cls).map(d=>d[1]);document.getElementById('printAllArea').innerHTML=ns.map(n=>buildOneReport(n)).join('');document.getElementById('reportArea').innerHTML='';document.body.classList.remove('printing-broadsheet');document.body.classList.add('printing-report');setTimeout(()=>{window.print();setTimeout(()=>document.body.classList.remove('printing-report'),500)},50);}
 function sendWhatsAppCurrent(){if(!requireDeveloperSection())return;let n=document.getElementById('repLearner').value;let cls=document.getElementById('cls').value,term=document.getElementById('term').value;let s=learnerSummary(cls,term,n);window.open('https://wa.me/?text='+encodeURIComponent(topMessage({name:n,cls:cls,raw:s.raw,aggr:s.aggr},term,metaStore.year||'2026/2027')),'_blank');}
 function sendSMSCurrent(){if(!requireDeveloperSection())return;let n=document.getElementById('repLearner').value;let cls=document.getElementById('cls').value,term=document.getElementById('term').value;let s=learnerSummary(cls,term,n);window.location.href='sms:?body='+encodeURIComponent(topMessage({name:n,cls:cls,raw:s.raw,aggr:s.aggr},term,metaStore.year||'2026/2027'));}
-function edit(i,f,el){if(blockIfArchive()){render();return;}if(locked){alert('Locked! Press Lock Reports to unlock');return;}let v=el.value;if(v!==''){v=Number(v);let mx=MAX[f];if(v<0)v=0;if(v>mx){v=mx;el.value=mx;alert('Maximum mark allowed is '+mx+'. Please enter a valid mark.');}}let rows=getRows();rows[i][f]=v;try{localStorage.setItem('jubilee_v2',JSON.stringify(store));}catch(e){console.warn('Local score backup could not be saved:',e.message);}let status=document.getElementById('cloudStatus');if(status)status.textContent='Mark saved on this device — syncing to cloud…';scheduleCloudSave();}
+function edit(i,f,el){if(blockIfArchive()){render();return;}if(locked){alert('Locked! Press Lock Reports to unlock');return;}let v=el.value;if(v!==''){v=Number(v);let mx=MAX[f];if(v<0)v=0;if(v>mx){v=mx;el.value=mx;alert('Maximum mark allowed is '+mx+'. Please enter a valid mark.');}}let rows=getRows();if(!rows[i])return;rows[i][f]=v;try{localStorage.setItem('jubilee_v2',JSON.stringify(store));}catch(e){console.warn('Local score backup could not be saved:',e.message);}refreshVisibleMarkCalculations();let status=document.getElementById('cloudStatus');if(status)status.textContent='Mark saved on this device — syncing to cloud…';scheduleCloudSave();}
 function editAtt(i,f,v){if(blockIfArchive()){render();return;}let r=getAtt();r[i][f]=v;localStorage.setItem('jubilee_att',JSON.stringify(attStore));localSave(false);renderReport();}function editName(i,el){
   if(blockIfArchive()){render();return;}
   let cls=document.getElementById('cls').value,rows=getRows(),row=rows[i];if(!row)return;
@@ -483,9 +645,9 @@ let repeaters=JSON.parse(localStorage.getItem('jubilee_repeaters')||'[]');functi
 function renderPromotionList(){let h='';['KG1','KG2','BS1','BS2','BS3','BS4','BS5','BS6','JHS1','JHS2','JHS3'].forEach(cls=>{let list=DATA.filter(d=>d[0]==cls).sort((a,b)=>a[1].localeCompare(b[1]));if(!list.length)return;h+='<h4>'+cls+' ('+list.length+') - Tick to REPEAT</h4>';list.forEach(d=>{let k=cls+'|'+d[1];let ch=repeaters.includes(k)?'checked':'';h+='<label style="display:block;padding:4px;border-bottom:1px solid #eee"><input type="checkbox" '+ch+' onchange="toggleRepeater(this)" data-key="'+k+'"> '+d[1]+' - <b>'+(ch?'WILL REPEAT':'WILL BE PROMOTED')+'</b></label>';});});document.getElementById('promoArea').innerHTML=h+'<p style="color:green;font-weight:bold">Repeaters ticked: '+repeaters.length+'</p>';renderPromoHistory();}
 function toggleRepeater(el){if(blockIfArchive()){renderPromotionList();return;}let k=el.getAttribute('data-key');if(el.checked){if(!repeaters.includes(k))repeaters.push(k);}else{repeaters=repeaters.filter(r=>r!==k);}saveRepeaters();renderPromotionList();}
 function restorePromoBackup(bk){DATA.length=0;let src=bk.listData||bk.DATA;src.forEach(d=>DATA.push(d));store=cp(bk.marksData||bk.store||{});attStore=cp(bk.attData||bk.attStore||{});if(bk.year){metaStore.year=bk.year;metaStore.academicYear=bk.year;try{localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));}catch(e){}}blankSlots={};saveBlanks();rebuildClasses();repeaters=cp(bk.repList||[]);saveRepeaters();saveDATA();localSave(false);buildAcademicYears();let sel=document.getElementById('repLearner');if(sel)sel.dataset.cls='';render();renderPromotionList();}
-async function doPromote(){if(!requireDeveloperSection())return;if(blockIfArchive())return;let curYear=metaStore.year||'2026/2027';let toYear=nextYear(curYear);if(!confirm('PROMOTE ALL?\n\nFrom: '+curYear+'\nTo: '+toYear+'\n\nContinue?'))return;let backup=snap();backup.listData=backup.DATA;backup.marksData=backup.store;backup.attData=backup.attStore;backup.repList=cp(repeaters);backup.year=curYear;backup.from=curYear;backup.to=toYear;promoHistory.push(backup);try{await savePromoHistory();}catch(e){promoHistory.pop();alert('Promotion stopped because Firebase could not save the promotion backup: '+e.message+'\nNo students have been moved.');return;}archiveStore[curYear]=snap();saveArchiveStore();let next={'KG1':'KG2','KG2':'BS1','BS1':'BS2','BS2':'BS3','BS3':'BS4','BS4':'BS5','BS5':'BS6','BS6':'JHS1','JHS1':'JHS2','JHS2':'JHS3'};let moved=0,movedOld=0;DATA.forEach(d=>{let cls=d[0],k=cls+'|'+d[1];if(repeaters.includes(k))return;if(cls==='JHS3'){d[0]='OLD STUDENTS - '+curYear;movedOld++;}else if(next[cls]){moved++;d[0]=next[cls];}});repeaters=[];saveRepeaters();metaStore.year=toYear;metaStore.academicYear=toYear;try{localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));}catch(e){}store={};attStore={};fixBlankSlots();rebuildClasses();document.getElementById('term').value='Term 1';let ry=document.getElementById('repYear');if(ry)ry.value=toYear;saveDATA();localSave(false);buildAcademicYears();refreshArchiveSelect();try{await saveCloudStateNow();}catch(e){alert('Promotion was applied on this device, but Firebase syncing failed: '+e.message+'\nPlease keep this page open and check your internet connection before logging out.');}alert('PROMOTION DONE! Moved: '+moved+' Old: '+movedOld+' New year: '+toYear);render();renderPromotionList();}
-async function undoPromote(){if(!requireDeveloperSection())return;if(blockIfArchive())return;if(!promoHistory.length){alert('No promotions to undo.');return;}let bk=promoHistory[promoHistory.length-1];if(!confirm('UNDO Last Promotion? Go back to '+(bk.from||bk.year||'')+'?'))return;promoHistory.pop();try{await savePromoHistory();}catch(e){promoHistory.push(bk);alert('Undo stopped because Firebase could not update promotion history: '+e.message);return;}restorePromoBackup(bk);try{await saveCloudStateNow();}catch(e){alert('Undo was applied on this device, but cloud syncing failed: '+e.message);}alert('UNDO DONE!');}
-async function undoAllPromote(){if(!requireDeveloperSection())return;if(blockIfArchive())return;if(!promoHistory.length){alert('No promotions to undo.');return;}let oldHistory=promoHistory.slice();let start=promoHistory[0];if(!confirm('UNDO ALL — Back to Start? Go back to '+(start.from||start.year||'')+'?'))return;promoHistory=[];try{await savePromoHistory();}catch(e){promoHistory=oldHistory;alert('Undo stopped because Firebase could not update promotion history: '+e.message);return;}restorePromoBackup(start);try{await saveCloudStateNow();}catch(e){alert('Undo was applied on this device, but cloud syncing failed: '+e.message);}localStorage.removeItem('jubilee_promotion_backup');alert('UNDO ALL DONE!');}
+async function doPromote(){if(!requireDeveloperSection())return;if(blockIfArchive())return;let curYear=metaStore.year||'2026/2027';let toYear=nextYear(curYear);if(!confirm('PROMOTE ALL?\n\nFrom: '+curYear+'\nTo: '+toYear+'\n\nContinue?'))return;let backup=snap();backup.listData=backup.DATA;backup.marksData=backup.store;backup.attData=backup.attStore;backup.repList=cp(repeaters);backup.year=curYear;backup.from=curYear;backup.to=toYear;promoHistory.push(backup);try{await savePromoHistory();}catch(e){promoHistory.pop();alert('Promotion stopped because Firebase could not save the promotion backup: '+e.message+'\nNo students have been moved.');return;}archiveStore[curYear]=snap();saveArchiveStore();let next={'KG1':'KG2','KG2':'BS1','BS1':'BS2','BS2':'BS3','BS3':'BS4','BS4':'BS5','BS5':'BS6','BS6':'JHS1','JHS1':'JHS2','JHS2':'JHS3'};let moved=0,movedOld=0;DATA.forEach(d=>{let cls=d[0],k=cls+'|'+d[1];if(repeaters.includes(k))return;if(cls==='JHS3'){d[0]='OLD STUDENTS - '+curYear;movedOld++;}else if(next[cls]){moved++;d[0]=next[cls];}});repeaters=[];saveRepeaters();metaStore.year=toYear;metaStore.academicYear=toYear;try{localStorage.setItem('jubilee_meta',JSON.stringify(metaStore));}catch(e){}store={};attStore={};fixBlankSlots();rebuildClasses();document.getElementById('term').value='Term 1';let ry=document.getElementById('repYear');if(ry)ry.value=toYear;saveDATA();localSave(false);buildAcademicYears();refreshArchiveSelect();try{await flushCloudSaveQueue();}catch(e){alert('Promotion was applied on this device, but Firebase syncing failed: '+e.message+'\nPlease keep this page open and check your internet connection before logging out.');}alert('PROMOTION DONE! Moved: '+moved+' Old: '+movedOld+' New year: '+toYear);render();renderPromotionList();}
+async function undoPromote(){if(!requireDeveloperSection())return;if(blockIfArchive())return;if(!promoHistory.length){alert('No promotions to undo.');return;}let bk=promoHistory[promoHistory.length-1];if(!confirm('UNDO Last Promotion? Go back to '+(bk.from||bk.year||'')+'?'))return;promoHistory.pop();try{await savePromoHistory();}catch(e){promoHistory.push(bk);alert('Undo stopped because Firebase could not update promotion history: '+e.message);return;}restorePromoBackup(bk);try{await flushCloudSaveQueue();}catch(e){alert('Undo was applied on this device, but cloud syncing failed: '+e.message);}alert('UNDO DONE!');}
+async function undoAllPromote(){if(!requireDeveloperSection())return;if(blockIfArchive())return;if(!promoHistory.length){alert('No promotions to undo.');return;}let oldHistory=promoHistory.slice();let start=promoHistory[0];if(!confirm('UNDO ALL — Back to Start? Go back to '+(start.from||start.year||'')+'?'))return;promoHistory=[];try{await savePromoHistory();}catch(e){promoHistory=oldHistory;alert('Undo stopped because Firebase could not update promotion history: '+e.message);return;}restorePromoBackup(start);try{await flushCloudSaveQueue();}catch(e){alert('Undo was applied on this device, but cloud syncing failed: '+e.message);}localStorage.removeItem('jubilee_promotion_backup');alert('UNDO ALL DONE!');}
 function showOldStudents(){if(!requireDeveloperSection())return;let olds=DATA.filter(d=>isOld(d[0]));if(!olds.length){document.getElementById('oldArea').innerHTML='<b>No Old Students yet.</b>';return;}let groups={};olds.forEach(d=>{if(!groups[d[0]])groups[d[0]]=[];groups[d[0]].push(d);});let html='<h4>Old Students — Total: '+olds.length+'</h4>';Object.keys(groups).sort().forEach(g=>{html+='<h5>'+g+' ('+groups[g].length+')</h5><table><tr><th>Name</th><th>Group</th><th>Sex</th></tr>'+groups[g].sort((a,b)=>a[1].localeCompare(b[1])).map(d=>'<tr><td class="name">'+d[1]+'</td><td>'+d[0]+'</td><td>'+d[2]+'</td></tr>').join('')+'</table>';});document.getElementById('oldArea').innerHTML=html;}
 function exportPromotionCSV(){if(!requireDeveloperSection())return;let rows=[['NAME','CURRENT CLASS','NEXT CLASS','STATUS']];['KG1','KG2','BS1','BS2','BS3','BS4','BS5','BS6','JHS1','JHS2','JHS3'].forEach(cls=>{DATA.filter(d=>d[0]==cls).forEach(d=>{let k=cls+'|'+d[1];let rep=repeaters.includes(k);let next={'KG1':'KG2','KG2':'BS1','BS1':'BS2','BS2':'BS3','BS3':'BS4','BS4':'BS5','BS5':'BS6','BS6':'JHS1','JHS1':'JHS2','JHS2':'JHS3','JHS3':'OLD STUDENTS'}[cls]||cls;rows.push([d[1],cls,rep?cls:next,rep?'REPEAT':'PROMOTED']);});});let csv=rows.map(r=>r.map(c=>'"'+String(c).replace(/"/g,'""')+'"').join(',')).join('\n');let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='Promotion-List.csv';a.click();}
 
