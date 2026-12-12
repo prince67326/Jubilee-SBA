@@ -196,8 +196,8 @@ const DEVELOPER_EMAIL = 'Jubileeschool1965@gmail.com';
 let developerSectionAccess = false;
 let developerAuthApp;
 try { developerAuthApp = firebase.app('developerPasswordCheck'); } catch(e) { developerAuthApp = firebase.initializeApp(firebaseConfig, 'developerPasswordCheck'); }
-const CLOUD_PATH = 'jubileeSBA/state';
-const PROMO_HISTORY_PATH = 'jubileeSBA/promotionHistory';
+const CLOUD_PATH = 'jubileeSBA/cloudSyncTest/state';
+const PROMO_HISTORY_PATH = 'jubileeSBA/cloudSyncTest/promotionHistory';
 let cloudSyncReady=false, cloudSaveTimer=null, cloudBusy=false, cloudSavePromise=null;
 let cloudListenerRef=null, cloudListenerHandler=null, cloudApplyingRemote=false, cloudDirty=false, cloudPendingRemote=false, cloudRevision=0, lastCloudUpdatedAt=0, cloudBaseState=null;
 let loggedIn=false;let currentTab=1;let viewingArchive=null;let savedBeforeArchive=null;let locked=false;let _top10=[];
